@@ -1,4 +1,6 @@
-name: "Snapshot: build & publish"
+# Managed by Snapshot. Unknown edits are never overwritten automatically.
+# snapshot-workflow-version: snapshot-v0.2.1-node24
+name: Snapshot — build & publish
 on:
   push:
     branches: [main, master]
@@ -10,32 +12,37 @@ on:
         default: false
 permissions:
   contents: read
+  id-token: write
+  attestations: write
 concurrency:
   group: snapshot-${{ github.ref }}
   cancel-in-progress: true
 env:
   # Immutable audited inputs for the free-tier test. Upgrade deliberately.
-  SNAPSHOT_WT_REF: 1260e2297ec932f63bfa535492d17da1c8c87e98 # WasmTarget v0.8.0 main
-  SNAPSHOT_ENGINE_REF: ccf6c28688499cbb972fe902447aa1101f3b48b6 # Snapshot.jl v0.4.2 main (Pluto-grade Wasm diagnostic provenance & card UI)
-  SNAPSHOT_EXPORT_SHA256: 235d3eb19d365af5efe64d072e88d856917bd4d8d9670882c4ce8649bee2eb67
-  SNAPSHOT_COLLECTION_SHA256: 388e96e571a120238409f2758d6b14f7912a7b50df6953b9ecdf0ae3afa8cac7
-  SNAPSHOT_UPLOAD_SHA256: df0f3700f02b9b0dfa0fe53a69acf694cbda6ab775d6e977f2c9c464c0437c6f
+  SNAPSHOT_WT_REF: cadb908093efee3b08a065f50930d3337916391d # WasmTarget main (2026-07-14)
+  SNAPSHOT_ENGINE_REF: 6d8157ae00ece37d64d65ed11baa7a07edfc1b08 # Snapshot.jl v0.2.1 (bundled Node 24 verifier)
+  SNAPSHOT_EXPORT_SHA256: dfa9b03bd1099e86a9ee00c02495e3e7a86cac2a0ad3115045e8e869aa9fe1e4
+  SNAPSHOT_COLLECTION_SHA256: d51830bd0932e21503f5dba9418649ac74e5b3e7148153f49a0c302ee4d428bc
+  SNAPSHOT_UPLOAD_SHA256: 318bbffce0d18336b1e172963fa7feeb12b648cd1be37a46ca2d6f95213dc4c7
+  BINARYEN_VERSION: version_125
   WASMTOOLS_VERSION: 1.244.0
+  BINARYEN_SHA256: 7c3bc16599c8274a04d34a504fe4be2047884f900e0e2da2f6fb9cd667183be4
   WASMTOOLS_SHA256: c3bf279c10e8ca37262773c829efd45423b5efeeb93ba1dc17baf25d9479074c
   SNAPSHOT_OPTIMIZE: size
   SNAPSHOT_ORACLE_SAMPLES: "5"
   SNAPSHOT_INGEST_URL: https://snapshot.show
 
 # Build model (general, one-size-fits-most):
-#   discover -> detect app vs collection + list notebooks using Julia stdlib only.
-#   export   -> a notebook collection fans out: one job per notebook, each restores
-#               a cached export or compiles its notebook in parallel (WasmTarget's
-#               bundled Binaryen_jll + Snapshot's bundled NodeJS_24_jll).
-#   publish  -> gather per-notebook outputs into one site, deduplicate the shared
-#               WasmMakie font atlas, then zip -> attest -> ingest (OIDC). Apps skip
-#               the matrix and build/publish in a single job.
+#   discover → detect app vs collection + list notebooks, and WARM the Julia depot
+#             cache (instantiate + precompile ONCE).
+#   export   → a notebook collection fans out: one job per notebook, each RESTORES
+#             the warmed depot (no re-precompile) and compiles its notebook in
+#             parallel. fail-fast:false so one bad notebook never sinks the rest.
+#   publish  → gather the per-notebook outputs into one site, DEDUPLICATE the shared
+#             WasmMakie font atlas, then zip → attest → ingest (OIDC). Apps skip the
+#             matrix and build/publish in a single job.
 # Fine-tuning is via the repo's snapshot.toml (type/app/home/theme/oracle) and a
-# blessed build.sh for apps: defaults work out of the box without any config.
+# blessed build.sh for apps — the defaults Just Work without any of that.
 
 jobs:
   workflow-update:
@@ -50,7 +57,6 @@ jobs:
   discover:
     if: github.event_name != 'push' || !contains(github.event.head_commit.message, '[snapshot workflow update]')
     runs-on: ubuntu-latest
-    timeout-minutes: 10
     outputs:
       kind: ${{ steps.d.outputs.kind }}
       matrix: ${{ steps.d.outputs.matrix }}
@@ -58,25 +64,34 @@ jobs:
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with: { path: repo }
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with: { repository: GroupTherapyOrg/WasmTarget.jl, ref: "${{ env.SNAPSHOT_WT_REF }}", path: WasmTarget.jl }
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with: { repository: GroupTherapyOrg/Snapshot.jl, ref: "${{ env.SNAPSHOT_ENGINE_REF }}", path: Snapshot.jl }
       - uses: julia-actions/setup-julia@4c0cb0fce8556fdb04a90347310e5db8b1f98fb9 # v2
         with: { version: "1.12" }
+      - uses: julia-actions/cache@d10a6fd8f31b12404a54613ebad242900567f2b9 # v2 — warms shared depot
+      - name: Instantiate + precompile engine (shared by every matrix job)
+        run: julia --project=Snapshot.jl -e 'using Pkg; Pkg.Registry.add("General"); Pkg.instantiate(); using Snapshot'
       - name: Fetch Snapshot driver + collection builder
         run: |
           curl -fsSL "${SNAPSHOT_INGEST_URL%/}/ci/sha256/${SNAPSHOT_EXPORT_SHA256}/export.jl" -o export.jl
           curl -fsSL "${SNAPSHOT_INGEST_URL%/}/ci/sha256/${SNAPSHOT_COLLECTION_SHA256}/collection.jl" -o collection.jl
+          curl -fsSL "${SNAPSHOT_INGEST_URL%/}/ci/sha256/${SNAPSHOT_UPLOAD_SHA256}/upload.mjs" -o upload.mjs
           echo "${SNAPSHOT_EXPORT_SHA256}  export.jl" | sha256sum -c -
           echo "${SNAPSHOT_COLLECTION_SHA256}  collection.jl" | sha256sum -c -
+          echo "${SNAPSHOT_UPLOAD_SHA256}  upload.mjs" | sha256sum -c -
       - id: d
         name: Discover (kind + notebook matrix)
         run: |
-          julia export.jl discover repo discover.json
+          julia --project=Snapshot.jl export.jl discover repo discover.json
           kind=$(jq -r '.kind' discover.json)
           matrix=$(jq -c '{nb: .notebooks}' discover.json)
           n=$(jq '.notebooks | length' discover.json)
           { echo "kind=$kind"; echo "matrix=$matrix"; echo "has_notebooks=$([ "${n:-0}" -gt 0 ] && echo true || echo false)"; } >> "$GITHUB_OUTPUT"
-          echo "-> kind=$kind, $n notebook(s)"
+          echo "→ kind=$kind, $n notebook(s)"
 
-  # Notebook collection: one parallel job per notebook
+  # ── a notebook collection: one parallel job per notebook ──────────────────
   export:
     needs: discover
     if: needs.discover.outputs.kind == 'collection' && needs.discover.outputs.has_notebooks == 'true'
@@ -88,27 +103,44 @@ jobs:
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with: { path: repo }
-      # Per-notebook export cache: keyed on notebook source hash, pinned WasmTarget
-      # and Snapshot engine SHAs, and compiler knobs. A cache hit skips cloning
-      # WasmTarget/Snapshot and skips Julia entirely.
-      # Overrides (always re-export): snapshot.toml `cache = false` or manual `force` input.
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with: { repository: GroupTherapyOrg/WasmTarget.jl, ref: "${{ env.SNAPSHOT_WT_REF }}", path: WasmTarget.jl }
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with: { repository: GroupTherapyOrg/Snapshot.jl, ref: "${{ env.SNAPSHOT_ENGINE_REF }}", path: Snapshot.jl }
+      # ── per-notebook export cache: key = notebook source hash + engine content +
+      # WasmTarget SHA + every knob that changes the compiled output (optimize level,
+      # oracle depth, Binaryen/wasm-tools versions). A cache HIT means NOTHING that
+      # affects this notebook's export changed since it was last built → restore its
+      # <slug>/ and skip Julia entirely. Only CHANGED notebooks pay the compile cost.
+      # OVERRIDES (skip the cache → always re-export):
+      #   • snapshot.toml `cache = false` (top-level: all notebooks; or per-[[notebooks]])
+      #   • manual run with the "force" checkbox (Actions → Run workflow)
+      # (Custom build.sh / app builds never use this cache — they always run in full.)
+      - id: keys
+        name: Compute cache key parts (WasmTarget SHA)
+        run: |
+          echo "wt=$(git -C WasmTarget.jl rev-parse HEAD)" >> "$GITHUB_OUTPUT"
       - id: cache
         if: matrix.nb.cache != false && inputs.force != true
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: _stage/${{ matrix.nb.slug }}
-          key: snap-nb-v5-${{ matrix.nb.slug }}-${{ hashFiles(format('repo/{0}', matrix.nb.notebook)) }}-wt${{ env.SNAPSHOT_WT_REF }}-eng${{ env.SNAPSHOT_ENGINE_REF }}-${{ env.SNAPSHOT_OPTIMIZE }}-o${{ env.SNAPSHOT_ORACLE_SAMPLES }}-t${{ env.WASMTOOLS_VERSION }}
-      - if: steps.cache.outputs.cache-hit != 'true'
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-        with: { repository: GroupTherapyOrg/WasmTarget.jl, ref: "${{ env.SNAPSHOT_WT_REF }}", path: WasmTarget.jl }
-      - if: steps.cache.outputs.cache-hit != 'true'
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-        with: { repository: GroupTherapyOrg/Snapshot.jl, ref: "${{ env.SNAPSHOT_ENGINE_REF }}", path: Snapshot.jl }
+          # v4: + oracle depth + Binaryen/wasm-tools versions (all affect the emitted
+          # wasm/verification). Engine-CONTENT hash (not commit SHA) so an engine
+          # docs-only push doesn't bust every tenant's notebook cache.
+          key: snap-nb-v4-${{ matrix.nb.slug }}-${{ hashFiles(format('repo/{0}', matrix.nb.notebook)) }}-wt${{ steps.keys.outputs.wt }}-eng${{ hashFiles('Snapshot.jl/src/**', 'Snapshot.jl/assets/**', 'Snapshot.jl/Project.toml') }}-${{ env.SNAPSHOT_OPTIMIZE }}-o${{ env.SNAPSHOT_ORACLE_SAMPLES }}-b${{ env.BINARYEN_VERSION }}-t${{ env.WASMTOOLS_VERSION }}
       - if: steps.cache.outputs.cache-hit != 'true'
         uses: julia-actions/setup-julia@4c0cb0fce8556fdb04a90347310e5db8b1f98fb9 # v2
         with: { version: "1.12" }
       - if: steps.cache.outputs.cache-hit != 'true'
-        uses: julia-actions/cache@d10a6fd8f31b12404a54613ebad242900567f2b9 # v2 (restores warmed depot)
+        uses: julia-actions/cache@d10a6fd8f31b12404a54613ebad242900567f2b9 # v2 — restores warmed depot
+      - if: steps.cache.outputs.cache-hit != 'true'
+        name: Install Binaryen (wasm-opt, wasm-merge)
+        run: |
+          curl -fsSL "https://github.com/WebAssembly/binaryen/releases/download/${BINARYEN_VERSION}/binaryen-${BINARYEN_VERSION}-x86_64-linux.tar.gz" -o binaryen.tar.gz
+          echo "${BINARYEN_SHA256}  binaryen.tar.gz" | sha256sum -c -
+          tar -xzf binaryen.tar.gz
+          echo "$PWD/binaryen-${BINARYEN_VERSION}/bin" >> "$GITHUB_PATH"
       - if: steps.cache.outputs.cache-hit != 'true'
         name: Install wasm-tools
         run: |
@@ -117,7 +149,7 @@ jobs:
           tar -xzf wasm-tools.tar.gz
           echo "$PWD/wasm-tools-${WASMTOOLS_VERSION}-x86_64-linux" >> "$GITHUB_PATH"
       - if: steps.cache.outputs.cache-hit != 'true'
-        name: Instantiate engine
+        name: Instantiate (restored cache → fast)
         run: julia --project=Snapshot.jl -e 'using Pkg; Pkg.instantiate()'
       - if: steps.cache.outputs.cache-hit != 'true'
         name: Activate Snapshot's bundled Node 24
@@ -135,26 +167,19 @@ jobs:
           echo "${SNAPSHOT_COLLECTION_SHA256}  collection.jl" | sha256sum -c -
       - if: steps.cache.outputs.cache-hit != 'true'
         name: Export ${{ matrix.nb.slug }}
-        env:
-          NB_SLUG: ${{ matrix.nb.slug }}
-          NB_PATH: ${{ matrix.nb.notebook }}
-        run: julia --project=Snapshot.jl export.jl one repo _stage "$NB_SLUG" "$NB_PATH"
+        run: julia --project=Snapshot.jl export.jl one repo _stage "${{ matrix.nb.slug }}" "${{ matrix.nb.notebook }}"
       - name: Cache status
-        env:
-          NB_SLUG: ${{ matrix.nb.slug }}
-          NB_CACHE: ${{ matrix.nb.cache }}
-          CACHE_HIT: ${{ steps.cache.outputs.cache-hit || 'false' }}
-          FORCE_RUN: ${{ inputs.force || 'false' }}
         run: |
+          hit="${{ steps.cache.outputs.cache-hit || 'false' }}"
           why=""
-          [ "$NB_CACHE" = "false" ] && why=" (snapshot.toml cache=false)"
-          [ "$FORCE_RUN" = "true" ] && why=" (forced re-export)"
-          if [ "$CACHE_HIT" = "true" ]; then
-            printf '♻️  `%s`: unchanged, reused cached export\n' "$NB_SLUG" >> "$GITHUB_STEP_SUMMARY"
+          [ "${{ matrix.nb.cache }}" = "false" ] && why=" (snapshot.toml cache=false)"
+          [ "${{ inputs.force }}" = "true" ] && why=" (forced re-export)"
+          if [ "$hit" = "true" ]; then
+            echo "♻️  \`${{ matrix.nb.slug }}\` — unchanged, reused cached export" >> "$GITHUB_STEP_SUMMARY"
           else
-            printf '🔨 `%s`: exported%s\n' "$NB_SLUG" "$why" >> "$GITHUB_STEP_SUMMARY"
+            echo "🔨 \`${{ matrix.nb.slug }}\` — exported$why" >> "$GITHUB_STEP_SUMMARY"
           fi
-          printf '%s cache-hit=%s%s\n' "$NB_SLUG" "$CACHE_HIT" "$why"
+          echo "${{ matrix.nb.slug }} cache-hit=$hit$why"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: nb-${{ matrix.nb.slug }}
@@ -166,11 +191,6 @@ jobs:
     needs: [discover, export]
     if: needs.discover.outputs.kind == 'collection' && needs.discover.outputs.has_notebooks == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
-    permissions:
-      contents: read
-      id-token: write
-      attestations: write
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with: { path: repo }
@@ -181,7 +201,7 @@ jobs:
       - uses: julia-actions/setup-julia@4c0cb0fce8556fdb04a90347310e5db8b1f98fb9 # v2
         with: { version: "1.12" }
       - uses: julia-actions/cache@d10a6fd8f31b12404a54613ebad242900567f2b9 # v2
-      - name: Instantiate engine
+      - name: Instantiate (restored cache → fast)
         run: julia --project=Snapshot.jl -e 'using Pkg; Pkg.instantiate()'
       - name: Activate Snapshot's bundled Node 24
         run: |
@@ -227,16 +247,12 @@ jobs:
       - name: Publish site to Snapshot (OIDC)
         run: node upload.mjs _stage upload-manifest.json
 
-  # Therapy app: single-job build + publish (snapshot.toml / build.sh drive it)
+  # ── a Therapy app: single-job build + publish (snapshot.toml/build.sh drive it) ──
   app-publish:
     needs: discover
     if: needs.discover.outputs.kind == 'app'
     runs-on: ubuntu-latest
     timeout-minutes: 300
-    permissions:
-      contents: read
-      id-token: write
-      attestations: write
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with: { path: repo }
@@ -247,6 +263,12 @@ jobs:
       - uses: julia-actions/setup-julia@4c0cb0fce8556fdb04a90347310e5db8b1f98fb9 # v2
         with: { version: "1.12" }
       - uses: julia-actions/cache@d10a6fd8f31b12404a54613ebad242900567f2b9 # v2
+      - name: Install Binaryen (wasm-opt, wasm-merge)
+        run: |
+          curl -fsSL "https://github.com/WebAssembly/binaryen/releases/download/${BINARYEN_VERSION}/binaryen-${BINARYEN_VERSION}-x86_64-linux.tar.gz" -o binaryen.tar.gz
+          echo "${BINARYEN_SHA256}  binaryen.tar.gz" | sha256sum -c -
+          tar -xzf binaryen.tar.gz
+          echo "$PWD/binaryen-${BINARYEN_VERSION}/bin" >> "$GITHUB_PATH"
       - name: Install wasm-tools
         run: |
           curl -fsSL "https://github.com/bytecodealliance/wasm-tools/releases/download/v${WASMTOOLS_VERSION}/wasm-tools-${WASMTOOLS_VERSION}-x86_64-linux.tar.gz" -o wasm-tools.tar.gz

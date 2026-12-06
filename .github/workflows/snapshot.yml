@@ -17,7 +17,7 @@ env:
   # Immutable audited inputs for the free-tier test. Upgrade deliberately.
   SNAPSHOT_WT_REF: 1260e2297ec932f63bfa535492d17da1c8c87e98 # WasmTarget v0.8.0 main
   SNAPSHOT_ENGINE_REF: ccf6c28688499cbb972fe902447aa1101f3b48b6 # Snapshot.jl v0.4.2 main (Pluto-grade Wasm diagnostic provenance & card UI)
-  SNAPSHOT_EXPORT_SHA256: 311f79e08a8a4bdea62f7388211e83466019bafce5207ca6fdc2390b30be6f20
+  SNAPSHOT_EXPORT_SHA256: 235d3eb19d365af5efe64d072e88d856917bd4d8d9670882c4ce8649bee2eb67
   SNAPSHOT_COLLECTION_SHA256: 388e96e571a120238409f2758d6b14f7912a7b50df6953b9ecdf0ae3afa8cac7
   SNAPSHOT_UPLOAD_SHA256: df0f3700f02b9b0dfa0fe53a69acf694cbda6ab775d6e977f2c9c464c0437c6f
   WASMTOOLS_VERSION: 1.244.0
